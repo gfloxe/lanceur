@@ -1,0 +1,40 @@
+# Publie une version : `git tag v0.2.0 && git push origin v0.2.0` (le numéro doit être celui de Cargo.toml).
+# Compile le launcher, fabrique l'installateur et le joint à la version GitHub, où le launcher le trouvera.
+name: Version
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  publier:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Vérifier le numéro de version
+        shell: pwsh
+        run: |
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$cargo" -ne "${{ github.ref_name }}") { throw "Le tag ${{ github.ref_name }} ne correspond pas à Cargo.toml ($cargo)" }
+
+      - name: Compiler
+        run: cargo build --release --locked
+
+      - name: Fabriquer l'installateur
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $v = "${{ github.ref_name }}".TrimStart('v')
+          & $iscc "/DAppVersion=$v" installer\lanceur.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC a échoué" }
+
+      - name: Publier la version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" "installer\Output\LanceurSetup-${{ github.ref_name }}.exe" --title "Lanceur ${{ github.ref_name }}" --generate-notes
