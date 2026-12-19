@@ -27,6 +27,8 @@ WizardStyle=modern
 ; Ferme le launcher s'il tourne encore pendant une mise à jour.
 CloseApplications=force
 UninstallDisplayName=Lanceur
+UninstallDisplayIcon={app}\lanceur.exe
+SetupIconFile=..\assets\lanceur.ico
 
 [Languages]
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"

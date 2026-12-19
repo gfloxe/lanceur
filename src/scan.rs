@@ -104,6 +104,8 @@ pub struct Game {
     /// Grande image large (vignette du haut).
     pub hero: Option<PathBuf>,
     pub status: Status,
+    /// Dossier d'installation : un programme lancé depuis ce dossier veut dire que le jeu tourne.
+    pub dir: Option<PathBuf>,
 }
 
 impl Game {
@@ -217,11 +219,12 @@ fn registry_games(_: &[&str], _: impl Fn(&dyn Fn(&str) -> Option<String>) -> Opt
 /// Une clé `GOG.com\Games\<id>` : on lance l'exécutable du jeu directement (pas besoin de GOG Galaxy).
 fn gog_game(val: &dyn Fn(&str) -> Option<String>) -> Option<Game> {
     let exe = PathBuf::from(val("exe")?);
-    let dir = val("workingDir").or_else(|| val("path")).map(PathBuf::from);
+    let work = val("workingDir").or_else(|| val("path")).map(PathBuf::from);
     Some(Game {
         name: val("gameName")?,
         store: Store::Gog,
-        launch: Launch::Program { exe, args: Vec::new(), dir },
+        dir: val("path").map(PathBuf::from).or_else(|| work.clone()),
+        launch: Launch::Program { exe, args: Vec::new(), dir: work },
         size: 0,
         cover: None,
         hero: None,
@@ -241,7 +244,8 @@ fn bnet_game(val: &dyn Fn(&str) -> Option<String>, bnet_exe: &Path) -> Option<Ga
         // Jeu inconnu de la table : on ouvre au moins Battle.net, le joueur clique sur Jouer.
         None => Launch::Url("battlenet://".into()),
     };
-    Some(Game { name: val("DisplayName")?, store: Store::BattleNet, launch, size: 0, cover: None, hero: None, status: Status::Ready })
+    let dir = val("InstallLocation").map(PathBuf::from);
+    Some(Game { name: val("DisplayName")?, store: Store::BattleNet, launch, size: 0, cover: None, hero: None, status: Status::Ready, dir })
 }
 
 /// Une clé Uninstall d'un autre launcher reconnu : jeux Riot (via le Riot Client) et Gaijin (War Thunder…).
@@ -274,14 +278,87 @@ fn launcher_game(val: &dyn Fn(&str) -> Option<String>) -> Option<Game> {
     };
     let name = val("DisplayName")?;
     let name = name.trim().trim_end_matches(" Launcher").to_string();
-    Some(Game { name, store, launch, size: 0, cover: None, hero: None, status: Status::Ready })
+    let dir = val("InstallLocation").map(PathBuf::from);
+    Some(Game { name, store, launch, size: 0, cover: None, hero: None, status: Status::Ready, dir })
 }
 
 /// Un jeu ajouté à la main : son nom est celui du fichier (raccourci ou programme).
 pub fn manual_game(path: &Path) -> Option<Game> {
     let name = path.file_stem()?.to_string_lossy().trim().to_string();
-    Some(Game { name, store: Store::Other, launch: Launch::Open(path.to_path_buf()), size: 0, cover: None, hero: None, status: Status::Ready })
+    // shortcut: un raccourci .lnk/.url n'est pas suivi jusqu'au jeu, donc « en jeu » n'est vu que pour un .exe ajouté.
+    let dir = path.extension().filter(|e| e.eq_ignore_ascii_case("exe")).and(path.parent()).map(Path::to_path_buf);
+    Some(Game { name, store: Store::Other, launch: Launch::Open(path.to_path_buf()), size: 0, cover: None, hero: None, status: Status::Ready, dir })
 }
+
+/// Programmes du jeu parmi ceux qui tournent : lancés depuis son dossier, sauf ses launchers,
+/// téléchargeurs, désinstalleurs et rapports de plantage (le jeu n'est pas lancé pour autant).
+pub fn game_pids(dir: &Path, procs: &[(u32, PathBuf)]) -> Vec<u32> {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let dir = format!("{}\\", norm(dir));
+    // Un dossier trop court (C:\) engloberait tout.
+    if dir.matches('\\').count() < 2 {
+        return Vec::new();
+    }
+    const NOT_GAME: [&str; 4] = ["launcher", "downloader", "unins", "crashpad"];
+    procs
+        .iter()
+        .filter(|(_, exe)| {
+            let name = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            norm(exe).starts_with(&dir) && !NOT_GAME.iter().any(|w| name.contains(w))
+        })
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// Programmes qui tournent : (numéro, chemin de l'exécutable). Ceux qu'on ne peut pas lire sont ignorés.
+#[cfg(windows)]
+pub fn processes() -> Vec<(u32, PathBuf)> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    let mut out = Vec::new();
+    // SAFETY : chaque handle est fermé ; les tampons vivent pendant les appels.
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID) {
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok() {
+                    out.push((e.th32ProcessID, PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))));
+                }
+                let _ = CloseHandle(h);
+            }
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn processes() -> Vec<(u32, PathBuf)> {
+    Vec::new()
+}
+
+/// Ferme de force un programme.
+#[cfg(windows)]
+pub fn kill(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    // SAFETY : handle fermé après usage.
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(h, 1);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn kill(_: u32) {}
 
 /// Fichiers qu'on peut ajouter comme jeu en les glissant sur le launcher.
 pub fn can_add(path: &Path) -> bool {
@@ -385,9 +462,13 @@ fn steam_games(root: &Path) -> Vec<Game> {
     let libs = steam_libraries(root);
     let cache = root.join("appcache").join("librarycache");
     libs.iter()
-        .flat_map(|lib| fs::read_dir(lib.join("steamapps")).into_iter().flatten().flatten())
-        .filter(|e| e.file_name().to_string_lossy().starts_with("appmanifest_"))
-        .filter_map(|e| parse_acf(&fs::read_to_string(e.path()).ok()?, &cache))
+        .flat_map(|lib| fs::read_dir(lib.join("steamapps")).into_iter().flatten().flatten().map(move |e| (lib, e)))
+        .filter(|(_, e)| e.file_name().to_string_lossy().starts_with("appmanifest_"))
+        .filter_map(|(lib, e)| {
+            let mut g = parse_acf(&fs::read_to_string(e.path()).ok()?, &cache)?;
+            g.dir = g.dir.map(|d| lib.join("steamapps").join("common").join(d));
+            Some(g)
+        })
         .collect()
 }
 
@@ -407,11 +488,13 @@ fn find_art(dir: &Path, names: &[&str]) -> Option<PathBuf> {
 }
 
 fn parse_acf(text: &str, cache: &Path) -> Option<Game> {
-    let (mut id, mut name, mut size) = (None, None, 0);
+    let (mut id, mut name, mut size, mut dir) = (None, None, 0, None);
     for (k, v) in text.lines().filter_map(kv) {
         match k {
             "appid" if id.is_none() => id = Some(v),
             "name" if name.is_none() => name = Some(v),
+            // Relatif à `steamapps/common` de sa bibliothèque.
+            "installdir" if dir.is_none() && !v.is_empty() => dir = Some(PathBuf::from(v)),
             "SizeOnDisk" => size = v.parse().unwrap_or(0),
             _ => {}
         }
@@ -434,6 +517,7 @@ fn parse_acf(text: &str, cache: &Path) -> Option<Game> {
         cover: find_art(&art, &["header.jpg", "library_header.jpg"]),
         hero: find_art(&art, &["library_hero.jpg"]),
         status: steam_status(text),
+        dir,
     })
 }
 
@@ -480,6 +564,62 @@ pub fn steam_statuses() -> Vec<(String, Status)> {
         .collect()
 }
 
+/// Manifeste avec le réglage Steam « Télécharger les mises à jour immédiatement » (valeur 2 de
+/// `AutoUpdateBehavior`, comme dans les propriétés du jeu), ou None s'il y est déjà ou n'a pas ce réglage.
+fn update_immediately(text: &str) -> Option<String> {
+    let mut changed = false;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| match kv(l) {
+            Some(("AutoUpdateBehavior", v)) if v != "2" => {
+                changed = true;
+                let indent = &l[..l.len() - l.trim_start().len()];
+                format!("{indent}\"AutoUpdateBehavior\"\t\t\"2\"")
+            }
+            _ => l.to_string(),
+        })
+        .collect();
+    changed.then(|| lines.join("\n") + if text.ends_with('\n') { "\n" } else { "" })
+}
+
+/// Lance tout de suite les mises à jour Steam en attente, sans fenêtre : Steam n'a pas de commande pour ça,
+/// mais télécharge aussitôt, dès son démarrage, les jeux réglés sur « immédiatement ». On ferme donc Steam,
+/// on règle ces jeux, puis on le relance en arrière-plan. Renvoie le nombre de jeux à mettre à jour.
+pub fn steam_update_all() -> Result<usize, String> {
+    let root = Path::new(STEAM_ROOT);
+    let pending: Vec<(PathBuf, String)> = steam_libraries(root)
+        .iter()
+        .flat_map(|lib| fs::read_dir(lib.join("steamapps")).into_iter().flatten().flatten())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("appmanifest_"))
+        .filter_map(|e| Some((e.path(), fs::read_to_string(e.path()).ok()?)))
+        .filter(|(_, text)| matches!(steam_status(text), Status::UpdateNeeded(_) | Status::UpdatePaused))
+        .collect();
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let steam = root.join("steam.exe");
+    let steam_running = || processes().iter().any(|(_, exe)| exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("steam.exe")));
+    if steam_running() {
+        // Steam réécrit ses manifestes en se fermant : on ne les touche qu'une fois qu'il est fermé.
+        Command::new(&steam).arg("-shutdown").spawn().map_err(|e| format!("Steam ne répond pas : {e}"))?;
+        let t = std::time::Instant::now();
+        while steam_running() {
+            if t.elapsed().as_secs() > 60 {
+                return Err("Steam ne s'est pas fermé, réessaie dans un instant".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    for (path, text) in &pending {
+        if let Some(new) = update_immediately(text) {
+            let tmp = path.with_extension("acf.part");
+            fs::write(&tmp, new).and_then(|_| fs::rename(&tmp, path)).map_err(|e| format!("Manifeste Steam illisible : {e}"))?;
+        }
+    }
+    launch(&Launch::Program { exe: steam, args: vec!["-silent".into()], dir: None }).map_err(|e| format!("Steam ne redémarre pas : {e}"))?;
+    Ok(pending.len())
+}
+
 fn epic_games(dir: &Path) -> Vec<Game> {
     fs::read_dir(dir)
         .into_iter()
@@ -517,6 +657,7 @@ fn parse_epic(text: &str) -> Option<Game> {
         cover: None,
         hero: None,
         status: Status::Ready,
+        dir: v["InstallLocation"].as_str().map(PathBuf::from),
     })
 }
 
@@ -560,6 +701,7 @@ mod tests {
         let g = launcher_game(&wt).unwrap();
         assert_eq!((g.name.as_str(), g.store), ("War Thunder", Store::Other));
         assert!(matches!(g.launch, Launch::Program { exe, .. } if exe == Path::new(r"C:\Jeux\WarThunder\launcher.exe")));
+        assert_eq!(g.dir.as_deref(), Some(Path::new(r"C:\Jeux\WarThunder\")));
 
         assert!(launcher_game(&entry(&[("DisplayName", "Discord"), ("Publisher", "Discord Inc.")])).is_none());
     }
@@ -589,6 +731,39 @@ mod tests {
         let none = Path::new("inexistant");
         assert!(parse_acf("\"appid\" \"228980\"\n\"name\" \"Steamworks Common Redistributables\"", none).is_none());
         assert!(parse_acf("\"appid\" \"1&calc\"\n\"name\" \"X\"", none).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lists_running_programs() {
+        let me = std::env::current_exe().unwrap();
+        assert!(processes().iter().any(|(pid, exe)| *pid == std::process::id() && exe == &me));
+    }
+
+    #[test]
+    fn steam_update_setting() {
+        let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"730\"\n\t\"AutoUpdateBehavior\"\t\t\"0\"\n\t\"UserConfig\"\n\t{\n\t}\n}\n";
+        let new = update_immediately(acf).unwrap();
+        assert!(new.contains("\n\t\"AutoUpdateBehavior\"\t\t\"2\"\n") && new.ends_with("}\n"));
+        assert_eq!(new.replace("\"2\"", "\"0\""), acf);
+        assert!(update_immediately(&new).is_none());
+        assert!(update_immediately("\"appid\" \"1\"").is_none());
+    }
+
+    #[test]
+    fn running_game() {
+        let p = |pid: u32, s: &str| (pid, PathBuf::from(s));
+        let procs = [
+            p(1, r"C:\Users\moi\AppData\Local\WarThunder\launcher.exe"),
+            p(2, r"C:\Users\moi\AppData\Local\WarThunder\beac_wt_mlauncher.exe"),
+            p(3, r"C:\Users\moi\AppData\Local\WarThunder\win64\aces.exe"),
+            p(4, r"C:\Users\moi\AppData\Local\WarThunderBis\aces.exe"),
+            p(5, r"C:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe"),
+        ];
+        assert_eq!(game_pids(Path::new(r"C:\Users\moi\AppData\Local\WarThunder\"), &procs), vec![3]);
+        assert_eq!(game_pids(Path::new("C:/Riot Games/VALORANT/live"), &procs), vec![5]);
+        assert!(game_pids(Path::new(r"C:\Riot Games\VALORANT\live"), &procs[..4]).is_empty());
+        assert!(game_pids(Path::new(r"C:\"), &procs).is_empty());
     }
 
     /// Simule une clé de registre à partir de paires (nom, valeur).

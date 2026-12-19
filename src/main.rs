@@ -330,6 +330,39 @@ fn spawn_statuses(ctx: &egui::Context) -> Receiver<Vec<(String, Status)>> {
     rx
 }
 
+/// Relit les programmes en cours toutes les 2 s (pour savoir quel jeu tourne) ; n'envoie que s'ils ont changé.
+fn spawn_processes(ctx: &egui::Context) -> Receiver<Vec<(u32, PathBuf)>> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let mut last = Vec::new();
+        loop {
+            let now = scan::processes();
+            if now != last {
+                if tx.send(now.clone()).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+                last = now;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    });
+    rx
+}
+
+/// Où en est le jeu sélectionné, pour son bouton.
+#[derive(Clone, Copy, PartialEq)]
+enum Run {
+    Idle,
+    /// Jouer vient d'être cliqué, le jeu n'est pas encore là.
+    Starting,
+    Playing,
+}
+
+/// Le temps qu'on attend un jeu après Jouer (une mise à jour Steam peut passer avant).
+const START_WAIT: f64 = 90.0;
+
 /// Pastille d'état d'un jeu (mise à jour, erreur…) ; rien s'il est prêt.
 fn status_pill(p: &egui::Painter, at: egui::Pos2, s: &Status, alpha: f32) {
     let Some(text) = s.label() else { return };
@@ -375,6 +408,13 @@ struct App {
     art_found: Option<Receiver<String>>,
     /// État des jeux Steam (mise à jour, erreur), relu toutes les quelques secondes.
     statuses: Receiver<Vec<(String, Status)>>,
+    /// Programmes en cours, relus toutes les 2 s.
+    procs: Receiver<Vec<(u32, PathBuf)>>,
+    running: Vec<(u32, PathBuf)>,
+    /// Jeu lancé depuis le launcher et l'heure du clic, tant qu'il n'est pas encore apparu.
+    starting: Option<(String, f64)>,
+    /// « Tout mettre à jour » en cours (Steam redémarre en arrière-plan).
+    updating_all: Option<Receiver<Result<usize, String>>>,
     scanning: Option<Receiver<(Vec<Game>, Option<WallpaperEngine>)>>,
     /// Wallpaper Engine, s'il est installé, et l'aperçu de chacun de ses fonds.
     we: Option<WallpaperEngine>,
@@ -446,6 +486,10 @@ impl App {
             art_found: None,
             manual: saved(KEY_MANUAL).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             statuses: spawn_statuses(&cc.egui_ctx),
+            procs: spawn_processes(&cc.egui_ctx),
+            running: Vec::new(),
+            starting: None,
+            updating_all: None,
             scanning: None,
             we: None,
             we_thumbs: Vec::new(),
@@ -830,9 +874,32 @@ impl App {
         }
     }
 
-    fn play(&mut self, i: usize) {
+    fn play(&mut self, i: usize, now: f64) {
         if let Some(g) = self.games.get(i) {
-            self.error = scan::launch(&g.launch).err().map(|e| format!("Impossible de lancer {} : {e}", g.name));
+            match self.run_state(g, now) {
+                Run::Starting => {}
+                Run::Playing => {
+                    for pid in g.dir.as_deref().map(|d| scan::game_pids(d, &self.running)).unwrap_or_default() {
+                        scan::kill(pid);
+                    }
+                }
+                Run::Idle => {
+                    self.error = scan::launch(&g.launch).err().map(|e| format!("Impossible de lancer {} : {e}", g.name));
+                    if self.error.is_none() {
+                        self.starting = Some((g.name.clone(), now));
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_state(&self, g: &Game, now: f64) -> Run {
+        if g.dir.as_deref().is_some_and(|d| !scan::game_pids(d, &self.running).is_empty()) {
+            Run::Playing
+        } else if self.starting.as_ref().is_some_and(|(n, t)| *n == g.name && now - t < START_WAIT) {
+            Run::Starting
+        } else {
+            Run::Idle
         }
     }
 
@@ -956,6 +1023,19 @@ impl eframe::App for App {
         let found: Vec<String> = self.art_found.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
         for name in found {
             self.reload_art(&name);
+        }
+        if let Some(done) = self.updating_all.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.updating_all = None;
+            self.error = done.err();
+        }
+        if let Some(procs) = self.procs.try_iter().last() {
+            self.running = procs;
+        }
+        // Le jeu lancé est apparu : il n'est plus « en lancement ».
+        if let Some(g) = self.starting.as_ref().and_then(|(n, _)| self.games.iter().find(|g| g.name == *n)) {
+            if self.run_state(g, now) != Run::Starting {
+                self.starting = None;
+            }
         }
         if let Some(fresh) = self.statuses.try_iter().last() {
             for g in self.games.iter_mut().filter(|g| g.store == Store::Steam) {
@@ -1235,16 +1315,31 @@ impl eframe::App for App {
                         }
                         let pending = self.games.iter().filter(|g| matches!(g.status, Status::UpdateNeeded(_) | Status::UpdatePaused)).count();
                         if pending > 0 {
+                            let busy = self.updating_all.is_some();
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let b = egui::Button::new(RichText::new(format!("⬇  Tout mettre à jour ({pending})")).color(th.on_accent))
+                                let text = if busy { "Steam redémarre…".to_string() } else { format!("⬇  Tout mettre à jour ({pending})") };
+                                let b = egui::Button::new(RichText::new(text).color(th.on_accent))
                                     .fill(th.accent)
                                     .corner_radius(CornerRadius::same((th.radius + 6).min(18)))
                                     .min_size(vec2(0.0, 34.0));
-                                let tip = "Ouvre les téléchargements de Steam, où les mises à jour attendent : Steam n'a pas de commande pour les lancer directement";
-                                if ui.add(b).on_hover_text(tip).clicked() {
-                                    self.error = scan::launch(&scan::Launch::Url("steam://open/downloads".into()))
-                                        .err()
-                                        .map(|e| format!("Impossible d'ouvrir Steam : {e}"));
+                                let tip = "Redémarre Steam en arrière-plan (sans fenêtre) et règle ces jeux sur « Télécharger les mises à jour immédiatement »";
+                                if ui.add_enabled(!busy, b).on_hover_text(tip).clicked() {
+                                    // Fermer Steam fermerait le jeu Steam en cours.
+                                    let playing = self.games.iter().find(|g| {
+                                        g.store == Store::Steam && g.dir.as_deref().is_some_and(|d| !scan::game_pids(d, &self.running).is_empty())
+                                    });
+                                    if let Some(g) = playing {
+                                        self.error = Some(format!("Ferme d'abord {} : Steam doit redémarrer pour lancer les mises à jour.", g.name));
+                                    } else {
+                                        let (tx, rx) = mpsc::channel();
+                                        let ctx = ui.ctx().clone();
+                                        std::thread::spawn(move || {
+                                            let _ = tx.send(scan::steam_update_all());
+                                            ctx.request_repaint();
+                                        });
+                                        self.updating_all = Some(rx);
+                                        self.error = None;
+                                    }
                                 }
                             });
                         }
@@ -1303,7 +1398,11 @@ impl eframe::App for App {
                     let rect = Rect::from_min_size(top.min, vec2(top.width(), HERO_MAX + (HERO_MIN - HERO_MAX) * t));
                     let appear = if anim { ease_out((now - self.selected_at) / 0.4) } else { 1.0 };
                     let art = self.heroes.get(self.selected).unwrap_or(&None);
-                    if hero(ui, rect, t, g, art, th, anim, now, appear) {
+                    let run = self.run_state(g, now);
+                    if run == Run::Starting {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)); // fin de l'attente
+                    }
+                    if hero(ui, rect, t, g, art, th, anim, now, appear, run) {
                         play = Some(self.selected);
                     }
                 }
@@ -1314,7 +1413,7 @@ impl eframe::App for App {
                     self.request_hero(i);
                 }
                 if let Some(i) = play {
-                    self.play(i);
+                    self.play(i, now);
                 }
                 if let Some(path) = remove {
                     self.manual.retain(|p| *p != path);
@@ -1435,7 +1534,7 @@ const HERO_MIN: f32 = 96.0;
 /// Bannière du jeu sélectionné, dans `rect`. `t` va de 0 (dépliée) à 1 (bande compacte collée en haut).
 /// Renvoie `true` si « Jouer » a été cliqué.
 #[allow(clippy::too_many_arguments)]
-fn hero(ui: &mut egui::Ui, rect: Rect, t: f32, g: &Game, art: &Art, th: &Theme, anim: bool, time: f64, appear: f32) -> bool {
+fn hero(ui: &mut egui::Ui, rect: Rect, t: f32, g: &Game, art: &Art, th: &Theme, anim: bool, time: f64, appear: f32, run: Run) -> bool {
     // Prend les clics de toute la bannière : les cartes qui défilent dessous ne les reçoivent pas.
     ui.interact(rect, ui.id().with("banniere"), Sense::click());
     let lerp = |a: f32, b: f32| a + (b - a) * t;
@@ -1476,8 +1575,13 @@ fn hero(ui: &mut egui::Ui, rect: Rect, t: f32, g: &Game, art: &Art, th: &Theme, 
     let pad = lerp(36.0, 20.0);
     let slide = 10.0 * (1.0 - appear);
     // Une mise à jour à faire change le bouton : Steam la télécharge avant de lancer le jeu.
-    let update = matches!(g.status, Status::UpdateNeeded(_) | Status::UpdatePaused);
-    let label = p.layout_no_wrap(if update { "Mettre à jour" } else { "Jouer" }.into(), FontId::proportional(16.0), th.on_accent);
+    let update = run == Run::Idle && matches!(g.status, Status::UpdateNeeded(_) | Status::UpdatePaused);
+    let (text, base, fg) = match run {
+        Run::Playing => ("Arrêter", Color32::from_rgb(0xE5, 0x48, 0x4D), Color32::WHITE),
+        Run::Starting => ("Lancement…", Color32::from_gray(96), Color32::from_gray(215)),
+        Run::Idle => (if update { "Mettre à jour" } else { "Jouer" }, th.accent, th.on_accent),
+    };
+    let label = p.layout_no_wrap(text.into(), FontId::proportional(16.0), fg);
     let (icon, gap) = (11.0, 10.0);
     let content = icon + gap + label.size().x;
     let btn_size = vec2(lerp(150.0, 130.0).max(content + 44.0), lerp(48.0, 44.0));
@@ -1498,16 +1602,24 @@ fn hero(ui: &mut egui::Ui, rect: Rect, t: f32, g: &Game, art: &Art, th: &Theme, 
     let title_y = lerp(rect.top() + 62.0, rect.center().y - title.size().y / 2.0) + slide;
     p.galley(pos2(title_x, title_y), title, white);
     let btn_r = th.radius * 3 / 4;
-    if anim {
+    if anim && run == Run::Idle {
         let s = ((time * 2.4).sin() * 0.5 + 0.5) as f32;
         p.rect_filled(btn.expand(2.0 + 4.0 * s), CornerRadius::same(btn_r + 2), th.accent.gamma_multiply(0.30 * s));
     }
     // Dessiné à la main : le glyphe ▶ vient d'une autre police que le texte et se décalait en hauteur.
-    let resp = ui.interact(btn, ui.id().with("jouer"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let fill = match (resp.is_pointer_button_down_on(), resp.hovered()) {
-        (true, _) => th.accent.gamma_multiply(0.85),
-        (false, true) => th.accent.lerp_to_gamma(Color32::WHITE, 0.12),
-        _ => th.accent,
+    // Grisé pendant le lancement : un second clic lancerait le jeu deux fois.
+    let sense = if run == Run::Starting { Sense::hover() } else { Sense::click() };
+    let mut resp = ui.interact(btn, ui.id().with("jouer"), sense);
+    if run != Run::Starting {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if run == Run::Playing {
+        resp = resp.on_hover_text("Ferme le jeu");
+    }
+    let fill = match (resp.is_pointer_button_down_on(), resp.hovered() && run != Run::Starting) {
+        (true, _) => base.gamma_multiply(0.85),
+        (false, true) => base.lerp_to_gamma(Color32::WHITE, 0.12),
+        _ => base,
     };
     p.rect_filled(btn, CornerRadius::same(btn_r), fill);
     // Icône + écart + texte, centrés ensemble. Le texte est centré sur l'encre de ses lettres, pas sur
@@ -1520,15 +1632,29 @@ fn hero(ui: &mut egui::Ui, rect: Rect, t: f32, g: &Game, art: &Art, th: &Theme, 
         (t.min(y), b.max(y + g.uv_rect.size.y))
     });
     let h = icon / 2.0;
-    let shape = if update {
-        // Flèche vers le bas posée sur un trait : « télécharger ».
-        p.line_segment([pos2(left, cy + h), pos2(left + icon, cy + h)], Stroke::new(1.6_f32, th.on_accent));
-        vec![pos2(left, cy - h * 0.6), pos2(left + icon, cy - h * 0.6), pos2(left + h, cy + h * 0.55)]
-    } else {
-        vec![pos2(left, cy - h), pos2(left + icon * 0.9, cy), pos2(left, cy + h)]
-    };
-    p.add(egui::Shape::convex_polygon(shape, th.on_accent, Stroke::NONE));
-    p.galley(pos2(left + icon + gap, cy - (top + bottom) / 2.0), label, th.on_accent);
+    match run {
+        // Carré « stop ».
+        Run::Playing => {
+            p.rect_filled(Rect::from_center_size(pos2(left + h, cy), Vec2::splat(icon * 0.85)), CornerRadius::same(2), fg);
+        }
+        // Petit anneau qui tourne : ça charge.
+        Run::Starting => {
+            let a = time as f32 * 5.0;
+            let arc: Vec<_> = (0..=12).map(|k| pos2(left + h, cy) + h * Vec2::angled(a + k as f32 * 0.38)).collect();
+            p.line(arc, Stroke::new(1.8_f32, fg));
+        }
+        Run::Idle => {
+            let shape = if update {
+                // Flèche vers le bas posée sur un trait : « télécharger ».
+                p.line_segment([pos2(left, cy + h), pos2(left + icon, cy + h)], Stroke::new(1.6_f32, fg));
+                vec![pos2(left, cy - h * 0.6), pos2(left + icon, cy - h * 0.6), pos2(left + h, cy + h * 0.55)]
+            } else {
+                vec![pos2(left, cy - h), pos2(left + icon * 0.9, cy), pos2(left, cy + h)]
+            };
+            p.add(egui::Shape::convex_polygon(shape, fg, Stroke::NONE));
+        }
+    }
+    p.galley(pos2(left + icon + gap, cy - (top + bottom) / 2.0), label, fg);
     resp.clicked()
 }
 
@@ -1701,14 +1827,19 @@ fn we_tile(ui: &mut egui::Ui, w: &scan::Wallpaper, thumb: &Art, selected: bool, 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Le logo, pour la fenêtre et la barre des tâches (l'exe a le sien, mis par build.rs).
+fn logo() -> egui::IconData {
+    let img = image::load_from_memory(include_bytes!("../assets/logo.png")).expect("logo.png").into_rgba8();
+    egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("")
             .with_decorations(false) // pas de barre Windows : l'app dessine la sienne
             .with_transparent(true) // pour le mode Wallpaper Engine ; sinon l'app peint un fond opaque
-            // Un pixel transparent : sans icône, eframe met son « e » ou Windows son icône générique.
-            .with_icon(egui::IconData { rgba: vec![0; 4], width: 1, height: 1 })
+            .with_icon(logo())
             // Démarre à la taille de l'écran de démarrage ; le launcher reprend ensuite sa taille habituelle,
             // qu'il retient lui-même (d'où `persist_window: false`).
             .with_inner_size(SPLASH)
